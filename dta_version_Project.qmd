@@ -1,0 +1,721 @@
+---
+title: "Data Translation Challenge"
+format: docx
+editor: visual
+---
+
+# 1. Setup and load the data
+
+```{r}
+#| label: setup
+#| include: true
+
+library(tidyverse)
+library(fixest)
+library(modelsummary)
+library(rdrobust)
+library(rddensity)
+library(broom)
+library(scales)
+library(DiagrammeR)
+library(knitr)
+
+
+load("DWI_Data.rdata")
+
+# Find the loaded data frame automatically
+obj_names <- ls()
+df_name <- obj_names[sapply(obj_names, function(x) inherits(get(x), "data.frame"))][1]
+dwi <- get(df_name)
+
+glimpse(dwi)
+summary(dwi)
+```
+
+# 2. Clean the data and construct the core variables
+
+```{r}
+dwi <- dwi %>%
+  mutate(
+    bac1 = as.numeric(bac1),
+    bac2 = as.numeric(bac2),
+    male = as.numeric(male),
+    white = as.numeric(white),
+    aged = as.numeric(aged),
+    recidivism = as.numeric(recidivism),
+    acc = as.numeric(acc),
+
+    # Alternative BAC measures for robustness
+    bac_mean = rowMeans(cbind(bac1, bac2), na.rm = TRUE),
+    bac_mean = ifelse(is.nan(bac_mean), NA, bac_mean),
+
+    bac_max = pmax(bac1, bac2, na.rm = TRUE),
+    bac_max = ifelse(is.infinite(bac_max), NA, bac_max),
+
+    # 0.08 RDD variables
+    bac_c_08 = bac1 - 0.08,
+    treat_08 = if_else(bac1 >= 0.08, 1, 0, missing = NA_real_)
+  ) %>%
+  filter(
+    !is.na(bac1),
+    !is.na(recidivism)
+  )
+
+summary(
+  select(
+    dwi,
+    bac1, bac2, bac_mean, bac_max,
+    bac_c_08, treat_08,
+    recidivism, male, white, aged, acc
+  )
+)
+```
+
+# 3. Basic data exploration
+
+```{r}
+
+ggplot(dwi, aes(x = bac1)) +
+  geom_histogram(
+    binwidth = 0.005,
+    boundary = 0,
+    color = "white",
+    fill = "skyblue"
+  ) +
+  geom_vline(
+    xintercept = 0.08,
+    linetype = "dashed",
+    color = "red",
+    linewidth = 1.2
+  ) +
+  labs(
+    title = "Distribution of Primary BAC Measure",
+    x = "BAC (bac1)",
+    y = "Count"
+  )
+
+dwi %>%
+  summarise(
+    n = n(),
+    recidivism_rate = mean(recidivism, na.rm = TRUE),
+    accident_rate = mean(acc, na.rm = TRUE),
+    mean_age = mean(aged, na.rm = TRUE),
+    share_male = mean(male, na.rm = TRUE),
+    share_white = mean(white, na.rm = TRUE)
+  )
+```
+
+# 4. Causal diagram
+
+This DAG says the design works by using the cutoff in BAC to isolate quasi-random variation in punishment severity near the threshold. Demographics affect BAC and recidivism, but near the cutoff the design is supposed to make those back doors irrelevant.
+
+The design relies on the assumption that drivers just above and just below a BAC cutoff are comparable except for the harsher sanction regime triggered at the threshold. Controls are therefore not needed for identification in the primary RD model, though I include them later as robustness checks and for precision.
+
+# 5. Function for Local RDD Estimation
+
+Why: This keeps the rest of the code clean and lets us run the same logic for `.08`
+
+```{r}
+
+tri_kernel <- function(x, h) {
+  pmax(1 - abs(x / h), 0)
+}
+
+make_rd_bins <- function(data, running, outcome, h, n_bins = 40) {
+  data %>%
+    filter(!is.na(.data[[running]]), !is.na(.data[[outcome]])) %>%
+    filter(abs(.data[[running]]) <= h) %>%
+    mutate(
+      bin = cut(
+        .data[[running]],
+        breaks = c(
+          seq(-h, 0, length.out = n_bins / 2 + 1),
+          seq(0, h, length.out = n_bins / 2 + 1)[-1]
+        ),
+        include.lowest = TRUE,
+        right = FALSE
+      )
+    ) %>%
+    group_by(bin) %>%
+    summarise(
+      x = mean(.data[[running]], na.rm = TRUE),
+      y = mean(.data[[outcome]], na.rm = TRUE),
+      n = n(),
+      .groups = "drop"
+    )
+}
+
+plot_rd_bins <- function(data, running, outcome, h, title, ylab) {
+  binned <- make_rd_bins(data, running, outcome, h)
+
+  ggplot(binned, aes(x = x, y = y)) +
+    geom_point(color = "steelblue", size = 2) +
+    geom_line(color = "steelblue") +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "red", linewidth = 1) +
+    labs(
+      title = title,
+      x = "BAC Relative to 0.08 Cutoff",
+      y = ylab
+    ) +
+    theme_minimal()
+}
+
+run_local_rd <- function(data, outcome, running, h, controls = NULL) {
+  tmp <- data %>%
+    filter(!is.na(.data[[running]]), !is.na(.data[[outcome]])) %>%
+    filter(abs(.data[[running]]) <= h) %>%
+    mutate(
+      run = .data[[running]],
+      treat = if_else(run >= 0, 1, 0),
+      w = tri_kernel(run, h)
+    )
+
+  rhs <- "treat + run + treat:run"
+
+  if (!is.null(controls) && length(controls) > 0) {
+    rhs <- paste(rhs, paste(controls, collapse = " + "), sep = " + ")
+  }
+
+  fml <- as.formula(paste(outcome, "~", rhs))
+
+  model <- feols(
+    fml,
+    data = tmp,
+    weights = ~w,
+    vcov = "hetero"
+  )
+
+  list(model = model, data = tmp)
+}
+```
+
+# 6a.Graph the outcome discontinuity at `.08`
+
+**Why:** Graphs are almost mandatory in RD. They justify why RD is even plausible.
+
+```{r}
+
+dwi <- dwi %>%
+  mutate(bac_c_08 = bac1 - 0.08)
+```
+
+```{r}
+#| label: outcome-plots
+
+h_plot_08 <- 0.03
+
+plot_rd_bins(
+  dwi,
+  running = "bac_c_08",
+  outcome = "recidivism",
+  h = h_plot_08,
+  title = "Recidivism Around the 0.08 BAC Cutoff",
+  ylab = "Mean Recidivism Rate"
+)
+```
+
+# 6b. RD plot with fitted lines (visualizing the discontinuity)
+
+```{r}
+# 6b. RD plot with fitted lines (visualizing the discontinuity)
+
+rdplot(
+  y = dwi$recidivism,
+  x = dwi$bac_c_08,
+  c = 0,
+  p = 1,
+  kernel = "triangular",
+  x.label = "BAC relative to 0.08 cutoff",
+  y.label = "Recidivism rate",
+  title = "Regression Discontinuity Plot at the 0.08 BAC Threshold"
+)
+```
+
+# 7. Graph the first stage / treatment discontinuity
+
+```{r}
+
+dwi <- dwi %>%
+  mutate(
+    bac_c_08 = bac1 - 0.08,
+    treat_08 = if_else(bac1 >= 0.08, 1, 0)
+  )
+```
+
+```{r}
+#| label: threshold-plots
+
+plot_rd_bins(
+  dwi,
+  running = "bac_c_08",
+  outcome = "treat_08",
+  h = h_plot_08,
+  title = "Threshold Crossing Around the 0.08 BAC Cutoff",
+  ylab = "Share at or Above 0.08"
+)
+```
+
+# 8. Manipulation / density test
+
+```{r}
+
+# 0.08 cutoff
+dens_08 <- rddensity(X = dwi$bac1, c = 0.08)
+summary(dens_08)
+
+# 0.15 cutoff
+dens_15 <- rddensity(X = dwi$bac1, c = 0.15)
+summary(dens_15)
+```
+
+## Density Test for Manipulation at the 0.08 BAC Threshold
+
+```{r}
+#| include: false
+
+dens_08 <- rddensity(X = dwi$bac1, c = 0.08)
+
+dens_plot <- rdplotdensity(
+  dens_08,
+  dwi$bac1,
+  xlab = "Blood Alcohol Content (BAC)",
+  ylab = "Estimated Density",
+  title = "Manipulation Test at the 0.08 BAC Threshold"
+)
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 6
+#| fig-cap: "Density of BAC around the 0.08 legal threshold"
+
+dens_plot$Estplot +
+  geom_vline(xintercept = 0.08, linetype = "dashed", color = "red")
+```
+
+# 9. Covariate continuity / placebo checks
+
+```{r}
+
+covariate_test <- function(data, outcome, running, h) {
+  out <- run_local_rd(data, outcome = outcome, running = running, h = h)
+  tidy(out$model) %>%
+    filter(term == "treat") %>%
+    mutate(variable = outcome)
+}
+
+h_cov_08 <- 0.02
+covars <- c("male", "white", "aged", "acc")
+
+cov_balance_08 <- map_dfr(
+  covars,
+  ~ covariate_test(dwi, .x, "bac_c_08", h_cov_08)
+)
+
+cov_balance_08
+```
+
+```{r}
+
+cov_balance_08 %>%
+  select(variable, estimate, std.error, p.value) %>%
+  rename(
+    Covariate = variable,
+    Estimate = estimate,
+    `Std. Error` = std.error,
+    `P-value` = p.value
+  ) %>%
+  kable(
+    caption = "Covariate Balance Around the 0.08 BAC Threshold",
+    digits = 3
+  )
+```
+
+# 9. Co-variate continuity / placebo checks
+
+## First placebo graph (Age)
+
+```{r}
+
+h_placebo <- 0.03
+
+plot_rd_bins(
+  dwi,
+  running = "bac_c_08",
+  outcome = "aged",
+  h = h_placebo,
+  title = "Age Around the 0.08 BAC Cutoff",
+  ylab = "Mean Age"
+)
+```
+
+## Second placebo graph (Male)
+
+```{r}
+
+plot_rd_bins(
+  dwi,
+  running = "bac_c_08",
+  outcome = "male",
+  h = h_placebo,
+  title = "Male Indicator Around the 0.08 BAC Cutoff",
+  ylab = "Share Male"
+)
+```
+
+# 10. Use `rdrobust` to get data-driven bandwidths
+
+```{r}
+
+rd_08 <- rdrobust(
+  y = dwi$recidivism,
+  x = dwi$bac_c_08,
+  c = 0,
+  p = 1,
+  kernel = "triangular"
+)
+
+summary(rd_08)
+
+h_08 <- as.numeric(rd_08$bws[1,1])
+
+h_08
+```
+
+# 11. Main local-linear RD models in `fixest::feols()`
+
+```{r}
+
+main_08 <- run_local_rd(
+  dwi,
+  outcome = "recidivism",
+  running = "bac_c_08",
+  h = h_08
+)
+
+etable(
+  list("Main RD Model (0.08 cutoff)" = main_08$model),
+  digits = 4
+)
+```
+
+In the local linear RD model, the coefficient on `treat` is the estimated jump in recidivism at the cutoff. Because the running variable is centered at the threshold, this coefficient is the local treatment effect of crossing into the harsher sanction regime.
+
+# 12. Robustness Check: Regression Discontinuity Estimates with Covariate Controls
+
+```{r}
+
+controls <- c("male", "white", "aged", "acc")
+
+ctrl_08 <- run_local_rd(
+  dwi,
+  outcome = "recidivism",
+  running = "bac_c_08",
+  h = h_08,
+  controls = controls
+)
+
+etable(
+  list(
+    "0.08 no controls" = main_08$model,
+    "0.08 + controls" = ctrl_08$model
+  ),
+  digits = 4
+)
+```
+
+```{r}
+
+controls <- c("male", "white", "aged", "acc")
+
+ctrl_08 <- run_local_rd(
+  dwi,
+  outcome = "recidivism",
+  running = "bac_c_08",
+  h = h_08,
+  controls = controls
+)
+
+etable(
+  list(
+    "0.08 no controls" = main_08$model,
+    "0.08 + controls" = ctrl_08$model
+  ),
+  digits = 4
+)
+```
+
+# 13. Bandwidth sensitivity analysis
+
+```{r}
+
+run_bandwidth_grid <- function(data, outcome, running, bandwidths) {
+  map_dfr(bandwidths, function(h) {
+    fit <- run_local_rd(data, outcome = outcome, running = running, h = h)$model
+    tibble(
+      bandwidth = h,
+      estimate = coef(fit)["treat"],
+      se = se(fit)["treat"]
+    )
+  }) %>%
+    mutate(
+      ci_low = estimate - 1.96 * se,
+      ci_high = estimate + 1.96 * se
+    )
+}
+
+bws_08 <- c(0.005, 0.0075, 0.01, 0.015, 0.02, 0.03)
+
+bw_results_08 <- run_bandwidth_grid(
+  dwi,
+  "recidivism",
+  "bac_c_08",
+  bws_08
+)
+
+bw_results_08
+```
+
+```{r}
+
+ggplot(bw_results_08, aes(x = bandwidth, y = estimate)) +
+  geom_point(color = "steelblue", size = 2) +
+  geom_line(color = "steelblue") +
+  geom_errorbar(aes(ymin = ci_low, ymax = ci_high), width = 0.0005) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "red") +
+  labs(
+    title = "Bandwidth Sensitivity: 0.08 BAC Cutoff",
+    x = "Bandwidth",
+    y = "Estimated Jump in Recidivism"
+  ) +
+  theme_minimal()
+```
+
+# 14. Compare a local linear model to a local quadratic model
+
+```{r}
+
+run_local_rd_quad <- function(data, outcome, running, h, controls = NULL) {
+  tmp <- data %>%
+    filter(!is.na(.data[[running]]), !is.na(.data[[outcome]])) %>%
+    filter(abs(.data[[running]]) <= h) %>%
+    mutate(
+      run = .data[[running]],
+      treat = if_else(run >= 0, 1, 0),
+      w = tri_kernel(run, h)
+    )
+
+  rhs <- "treat + run + I(run^2) + treat:run + treat:I(run^2)"
+
+  if (!is.null(controls) && length(controls) > 0) {
+    rhs <- paste(rhs, paste(controls, collapse = ' + '), sep = ' + ')
+  }
+
+  fml <- as.formula(paste(outcome, "~", rhs))
+
+  model <- feols(
+    fml,
+    data = tmp,
+    weights = ~w,
+    vcov = "hetero"
+  )
+
+  list(model = model, data = tmp)
+}
+
+quad_08 <- run_local_rd_quad(
+  dwi,
+  "recidivism",
+  "bac_c_08",
+  h_08
+)
+
+etable(
+  list(
+    "0.08 local linear" = main_08$model,
+    "0.08 local quadratic" = quad_08$model
+  ),
+  digits = 4
+)
+```
+
+# 15. Handle the two BAC tests explicitly
+
+I treat `bac1` as the primary running variable because it is the assignment-relevant BAC measure described in the data documentation. I then re-estimate the design using the second test, the average of the two tests, and the maximum BAC as robustness checks to show that the qualitative conclusion does not hinge on one measurement choice.
+
+Our recommendation:
+
+-   **Primary specification:** `bac1`
+
+-   **Robustness checks:** `bac2`, `bac_mean`, `bac_max`
+
+```{r}
+
+run_alt_bac_rd <- function(data, bac_var, cutoff, outcome = "recidivism", h = h_08) {
+  tmp <- data %>%
+    filter(!is.na(.data[[bac_var]]), !is.na(.data[[outcome]])) %>%
+    mutate(
+      run = .data[[bac_var]] - cutoff,
+      treat = if_else(.data[[bac_var]] >= cutoff, 1, 0),
+      w = tri_kernel(run, h)
+    ) %>%
+    filter(abs(run) <= h)
+
+  feols(
+    recidivism ~ treat + run + treat:run,
+    data = tmp,
+    weights = ~w,
+    vcov = "hetero"
+  )
+}
+
+alt_08_bac1 <- run_alt_bac_rd(dwi, "bac1", 0.08)
+alt_08_bac2 <- run_alt_bac_rd(dwi, "bac2", 0.08)
+alt_08_mean <- run_alt_bac_rd(dwi, "bac_mean", 0.08)
+alt_08_max  <- run_alt_bac_rd(dwi, "bac_max", 0.08)
+
+etable(
+  list(
+    "Primary BAC (bac1)" = alt_08_bac1,
+    "Second Reading (bac2)" = alt_08_bac2,
+    "Average BAC" = alt_08_mean,
+    "Maximum BAC" = alt_08_max
+  ),
+  digits = 4
+)
+```
+
+# 16. Placebo Tests with Alternative BAC Cutoffs
+
+```{r}
+
+run_fake_cutoff <- function(data, outcome, bac_var, fake_cutoff, h = 0.02) {
+  tmp <- data %>%
+    filter(!is.na(.data[[bac_var]]), !is.na(.data[[outcome]])) %>%
+    mutate(
+      run = .data[[bac_var]] - fake_cutoff,
+      treat = if_else(.data[[bac_var]] >= fake_cutoff, 1, 0),
+      w = tri_kernel(run, h)
+    ) %>%
+    filter(abs(run) <= h)
+
+  fit <- feols(
+    as.formula(paste(outcome, "~ treat + run + treat:run")),
+    data = tmp,
+    weights = ~w,
+    vcov = "hetero"
+  )
+
+  tibble(
+    cutoff = fake_cutoff,
+    estimate = coef(fit)["treat"],
+    se = se(fit)["treat"]
+  )
+}
+
+fake_cutoffs <- c(0.06, 0.07, 0.09, 0.10, 0.13, 0.14, 0.16)
+
+fake_results <- map_dfr(fake_cutoffs, ~run_fake_cutoff(dwi, "recidivism", "bac1", .x, h = 0.02)) %>%
+  mutate(
+    ci_low = estimate - 1.96 * se,
+    ci_high = estimate + 1.96 * se
+  )
+
+fake_results
+```
+
+```{r}
+
+ggplot(fake_results, aes(x = cutoff, y = estimate)) +
+  geom_point() +
+  geom_errorbar(aes(ymin = ci_low, ymax = ci_high), width = 0.002) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_vline(xintercept = c(0.08), linetype = "dotted") +
+  labs(
+    title = "Placebo Cutoff Estimates",
+    x = "Fake BAC Cutoff",
+    y = "Estimated Jump in Recidivism"
+  )
+```
+
+# 17. Summary of Main and Robustness RD Estimates at the 0.08 BAC Threshold
+
+```{r}
+
+modelsummary(
+  list(
+    "Main: 0.08 local linear" = main_08$model,
+    "Robustness: 0.08 + controls" = ctrl_08$model,
+    "Robustness: 0.08 local quadratic" = quad_08$model
+  ),
+  coef_map = c(
+    "treat" = "Above cutoff",
+    "run" = "BAC relative to cutoff",
+    "treat:run" = "Above cutoff × BAC relative to cutoff"
+  ),
+  gof_omit = "AIC|BIC|Log.Lik|Adj|Within|Pseudo",
+  stars = TRUE,
+  output = "markdown"
+)
+
+```
+
+# 18. Final Estimation Object for Interpretation
+
+```{r}
+
+best_estimate <- tidy(main_08$model) %>%
+  filter(term == "treat") %>%
+  mutate(
+    ci_low = estimate - 1.96 * std.error,
+    ci_high = estimate + 1.96 * std.error
+  )
+
+best_estimate
+```
+
+# 19. Structure of the Paper
+
+## Research question
+
+Do harsher punishments at BAC thresholds reduce later drunk-driving recidivism?
+
+## Design choice
+
+I use a regression discontinuity design because punishment severity changes discontinuously at BAC thresholds of `.08`and `.15`, allowing a local comparison of drivers just below and just above each cutoff.
+
+## Primary running variable
+
+`bac1`, because it is the BAC measure used to determine punishment severity in the assignment description.
+
+## Primary model
+
+Local linear RD with:
+
+-   centered running variable
+
+-   triangular kernel
+
+-   heteroskedasticity-robust SEs
+
+-   bandwidth guided by `rdrobust`
+
+## Supporting checks
+
+-   graphical discontinuity plots
+
+-   density test for manipulation
+
+-   covariate continuity tests
+
+-   bandwidth sensitivity
+
+-   alternative BAC measures
+
+-   fake-cutoff placebo tests
+
+## Interpretation
+
+The coefficient on `treat` is the local jump in recidivism at the cutoff, interpreted as the effect of entering the harsher sanction regime for drivers near that threshold.
+
+The `echo: false` option disables the printing of code (only output is displayed).
